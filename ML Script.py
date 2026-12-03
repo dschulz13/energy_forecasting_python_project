@@ -104,6 +104,56 @@ def create_time_variables(df):
     del(df)
     gc.collect()    
     
+def create_calendar_variables(df):
+    # Load data file generated via ChatGPT with German holidays by date, affected
+    # regions, the estimated share of the population affected by the holiday, etc.
+    holidays = pd.read_csv('germany_public_holidays_2015_2026.csv')
+    # Format date column as datetime
+    holidays['date'] = pd.to_datetime(holidays['date'], format = '%Y-%m-%d')
+    holidays['date'] = holidays['date'].dt.tz_localize('Europe/Berlin')
+    # Create one column describing exactly the affected areas
+    holidays['affected_area'] = holidays['affected_states'] + ' # ' + holidays['scope']
+    # Format some variables as category variables
+    holidays['affected_area'] = holidays['affected_area'].astype('category')
+    holidays['holiday_english'] = holidays['holiday_english'].astype('category')
+    # Drop unnecessary variables
+    holidays = holidays.drop(['holiday_german', 'affected_states', 'scope', 'notes', 'population_share_basis'], axis = 1)
+    
+    # From the input timestamps, generate a date variable (cutting off the time)
+    df['date'] = pd.to_datetime(dataset['Timestamp'].dt.strftime('%Y-%m-%d'), format = '%Y-%m-%d')
+    df['date'] = df['date'].dt.tz_localize('Europe/Berlin')
+    # Left join the holiday data onto the timestamp data
+    df = concat_merge(df, holidays, merge_on = ['date'])
+    # Drop the pure date variable
+    df = df.drop(['date'], axis = 1)
+    # Make some variables string variables again
+    df['holiday_english'] = df['holiday_english'].astype(str)
+    df['affected_area'] = df['affected_area'].astype(str)
+    # Set missings to 'none' (for string variables) or to 0.0 for the population share
+    df.loc[pd.isna(df['holiday_english']), 'holiday_english'] = 'none'
+    df.loc[pd.isna(df['affected_area']), 'affected_area'] = 'none'
+    df.loc[pd.isna(df['population_share_germany_pct']), 'population_share_germany_pct'] = 0.0
+    # Reformat string variables as category variables
+    df['holiday_english'] = df['holiday_english'].astype('category')
+    df['affected_area'] = df['affected_area'].astype('category')
+    
+    # Weekend indicator
+    df['weekday'] = df['Timestamp'].dt.day_of_week + 1
+    df['weekend'] = 'no'
+    df.loc[(df['weekday'] >= 6), 'weekend'] = 'yes'
+    df['weekend'] = df['weekend'].astype('category')
+
+    # Working day indicator
+    df['workingday'] = 'yes'
+    df.loc[(df['weekday'] == 7) | (df['holiday_english'] != 'none'), 'workingday'] = 'no'
+    df = df.drop(['weekday'], axis = 1)
+
+    # Save as feather file
+    df.to_feather('calendar-variables.feather')
+    # Delete and clean
+    del(df, holidays)
+    gc.collect()
+
 
 # Load data
 dataset = pd.read_feather('German_Energy_Consumption_20181001_to_20261108.feather')
@@ -111,10 +161,63 @@ dataset = pd.read_feather('German_Energy_Consumption_20181001_to_20261108.feathe
 # Create data frame with time-related variables
 create_time_variables(dataset[['Timestamp']])
 
+# Create calendar variables
+create_calendar_variables(dataset[['Timestamp']])
+
+# Lag variables
+df_lag = dataset.copy()
+df_lag['Timestamp'] = pd.to_datetime(df_lag['Timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S'), format = '%Y-%m-%d %H:%M:%S')
+df_lag['Timediff'] = df_lag['Timestamp'].diff()
+df_lag['Timediff'].unique()
+df_lag['Timediff'] = df_lag['Timediff'].astype('str')
+df_lag.loc[df_lag['Timediff'] == '0 days 00:15:00', 'Timediff'] = '15'
+df_lag.loc[df_lag['Timediff'] == '-1 days +23:15:00', 'Timediff'] = '-45'
+df_lag.loc[df_lag['Timediff'] == '0 days 01:15:00', 'Timediff'] = '75'
+df_lag['Timediff'] = df_lag['Timediff'].astype('Int64')
+df_lag.loc[0, 'Timediff'] = 15
+
+### Interpolate missings
+idx = df_lag.loc[df_lag['Timediff'] == 75, 'Timestamp'].index
+x = np.array([1, 2, 3, 4])
+upd_times = ['02:00:00', '02:15:00', '02:30:00', '02:45:00']
+for i in idx:
+    y_interp = np.interp(x = x, xp = np.array([0, 5]), fp = df_lag.loc[[i - 1, i], 'Value'].to_numpy())
+    date = df_lag.loc[i, 'Timestamp'].strftime('%Y-%m-%d')
+    new_dates = np.array([date + ' ' + tvals for tvals in upd_times])
+    df_add = pd.DataFrame({
+        'Timestamp': new_dates,
+        'Value': y_interp,
+        'Timediff': 15,
+    })
+    df_add['Timestamp'] = pd.to_datetime(df_add['Timestamp'], format = '%Y-%m-%d %H:%M:%S')
+    df_lag.loc[i, 'Timediff'] = 15
+    df_lag = pd.concat([df_lag, df_add], axis = 0, ignore_index = True)
+
+df_lag = (
+    df_lag
+        .sort_values(by = ['Timestamp'], axis = 0, ascending = [True])
+        .reset_index(drop = True)
+)
+
+### Average over duplicate time points
+idx = df_lag.loc[df_lag['Timediff'] == -45, 'Timestamp'].index[::-1]
+for i in idx:
+    x = df_lag.loc[i:(i + 3), 'Timestamp'].copy().reset_index(drop = True)
+    print(x)
+    y = df_lag.loc[i:(i + 3), 'Value'].copy().reset_index(drop = True)
+    for j in range(0, 4):
+        y[j] = (df_lag.loc[i + j, 'Value'] + df_lag.loc[i + j - 4, 'Value']) / 2
+        df_add = pd.DataFrame({
+            'Timestamp': x,
+            'Value': y,
+            'Timediff': 15
+        })
+    df_lag = df_lag.drop(list(range(i - 4, i + 4)), axis = 0)
+    df_lag = pd.concat([df_lag, df_add], axis = 0, ignore_index = True)
+
 # Price variables
 price_df = pd.read_feather('German_Energy_Market_Price_20181001_to_20261108.feather')
 price_df = price_df.rename(columns = {'Value': 'Price'})
-price_df['Time'] = price_df.index.astype(int) + 1
 price_df = reduce_mem_size(price_df)
 
 price_df['Year'] = price_df['Timestamp'].dt.year
