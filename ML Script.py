@@ -154,7 +154,15 @@ def create_calendar_variables(df):
     del(df, holidays)
     gc.collect()
 
+def create_lag_features(df, df_lag):
+    df['timestamp_no_tz'] = pd.to_datetime(df['Timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S'), format = '%Y-%m-%d %H:%M:%S')
+    final_lag_df = concat_merge(df, df_lag, merge_on = ['timestamp_no_tz'])
+    final_lag_df = final_lag_df.drop(['timestamp_no_tz'], axis = 1)
+    final_lag_df.to_feather('lag-variables.feather')
+    del(df)
+    gc.collect()
 
+check = pd.read_feather('calendar-variables.feather')
 # Load data
 dataset = pd.read_feather('German_Energy_Consumption_20181001_to_20261108.feather')
 
@@ -164,7 +172,7 @@ create_time_variables(dataset[['Timestamp']])
 # Create calendar variables
 create_calendar_variables(dataset[['Timestamp']])
 
-# Lag variables
+# Lag lookup-table
 df_lag = dataset.copy()
 df_lag['Timestamp'] = pd.to_datetime(df_lag['Timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S'), format = '%Y-%m-%d %H:%M:%S')
 df_lag['Timediff'] = df_lag['Timestamp'].diff()
@@ -195,7 +203,6 @@ for i in idx:
 
 df_lag = (
     df_lag
-        .sort_values(by = ['Timestamp'], axis = 0, ascending = [True])
         .reset_index(drop = True)
 )
 
@@ -214,6 +221,68 @@ for i in idx:
         })
     df_lag = df_lag.drop(list(range(i - 4, i + 4)), axis = 0)
     df_lag = pd.concat([df_lag, df_add], axis = 0, ignore_index = True)
+
+df_lag = (
+    df_lag
+        .sort_values(by = ['Timestamp'], axis = 0, ascending = True)
+        .reset_index(drop = True)
+        .drop(['Timediff'], axis = 1)
+)
+
+### Create actual lag variables
+min_lag = 672       # Exactly one week back
+max_lag = 685       # One week and extra thirteen 15-minute intervals back
+lag_list = list(range(min_lag, max_lag + 1))
+for lag in range(672 + 96, 672 + 15 * 96, 96):    # Exactly going back one day, two days, ...,
+    lag_list.append(lag)                          # fourteen days from the day one week back
+
+# Actually assign the lag variables
+for lag in lag_list:
+    df_lag['lag_' + str(lag)] = df_lag['Value'].shift(lag)
+
+### Rolling mean and sd features (in units of quarters)
+num_quarter_list = [4, 12, 48, 96, 2 * 96, 3 * 96]   # number of past quarters to consider
+                                                     # for rolling features (one hour, three hours,
+                                                     # 12 hours, 24 hours, two days, three days) from
+                                                     # values shifted by one week
+
+for num_quarter in num_quarter_list:
+    df_lag['roll_mean_quarter_' + str(num_quarter)] = df_lag['Value'].shift(672).rolling(num_quarter).mean()
+    df_lag['roll_sd_quarter_' + str(num_quarter)] = df_lag['Value'].shift(672).rolling(num_quarter).std()
+
+### Rolling mean and sd features (in units of days)
+num_day_list = [7, 14, 30, 60, 180]
+
+df_lag['time_of_day'] = df_lag['Timestamp'].dt.strftime('%H:%M:%S').astype('category')
+df_lag['weekday'] = df_lag['Timestamp'].dt.day_of_week
+
+for num_day in num_day_list:
+    df_lag['roll_mean_day_' + str(num_day)] = df_lag.groupby(['time_of_day'])['Value'].transform(
+        lambda x: x.shift(7).rolling(num_day).mean()
+    )
+    df_lag['roll_sd_day_' + str(num_day)] = df_lag.groupby(['time_of_day'])['Value'].transform(
+        lambda x: x.shift(7).rolling(num_day).std()
+    )
+
+### Rolling mean and sd features (in units of weeks)
+num_week_list = [4, 8, 12, 16, 20]
+
+df_lag['weekday'] = df_lag['Timestamp'].dt.day_of_week
+
+for num_week in num_week_list:
+    df_lag['roll_mean_week_' + str(num_week)] = df_lag.groupby(['weekday', 'time_of_day'])['Value'].transform(
+        lambda x: x.shift(1).rolling(num_week).mean()
+    )
+    df_lag['roll_sd_week_' + str(num_week)] = df_lag.groupby(['weekday', 'time_of_day'])['Value'].transform(
+        lambda x: x.shift(1).rolling(num_week).std()
+    )
+
+df_lag = df_lag.drop(['weekday', 'time_of_day', 'Value'], axis = 1)
+df_lag = df_lag.rename(columns = {'Timestamp': 'timestamp_no_tz'})
+
+###########
+
+create_lag_features(dataset[['Timestamp']], df_lag)
 
 # Price variables
 price_df = pd.read_feather('German_Energy_Market_Price_20181001_to_20261108.feather')
