@@ -231,7 +231,7 @@ df_lag = (
 
 ### Create actual lag variables
 min_lag = 672       # Exactly one week back
-max_lag = 685       # One week and extra thirteen 15-minute intervals back
+max_lag = 687       # One week and extra fifteen 15-minute intervals back
 lag_list = list(range(min_lag, max_lag + 1))
 for lag in range(672 + 96, 672 + 15 * 96, 96):    # Exactly going back one day, two days, ...,
     lag_list.append(lag)                          # fourteen days from the day one week back
